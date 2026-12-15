@@ -168,7 +168,8 @@ export const NodeEvent = Schema.Union([
     movedPlayerIds: Schema.Array(wirePlayerId).check(Schema.isMaxLength(MAX_MOVE_GROUP)),
     failedPlayerIds: Schema.Array(wirePlayerId).check(Schema.isMaxLength(MAX_MOVE_GROUP)),
     reason: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
-    phase: Schema.Literal('source_commit'),
+    /** source_ack: a client reported its move result; source_commit: the commit path published. */
+    phase: Schema.Literals(['source_ack', 'source_commit']),
   }),
   /** Target admitted every reserved player: the move actually landed. */
   Schema.TaggedStruct('move.completed', {
