@@ -247,14 +247,21 @@ export const ManagerCommand = Schema.Union([
       'level-consolidation',
     ]),
     expiresAt: UnixMs,
-    expectedParticipants: Schema.Array(
+    /**
+     * Identity of every participant, so the source can refuse the commit if one
+     * of them reconnected meanwhile.
+     *
+     * Absent for an operator override: a manual move is not blocked by a
+     * missing identity, and the source then validates presence only.
+     */
+    expectedParticipants: Schema.optional(Schema.Array(
       Schema.Struct({
         playerId: wirePlayerId,
         sessionId: SessionId,
         levelId: LevelId,
         lvSeq: LevelSequenceSchema,
       }),
-    ).check(Schema.isMaxLength(MAX_MOVE_GROUP)),
+    ).check(Schema.isMaxLength(MAX_MOVE_GROUP))),
   }),
   /** Ask the node to send a full telemetry frame. */
   Schema.TaggedStruct('room.sync', {
