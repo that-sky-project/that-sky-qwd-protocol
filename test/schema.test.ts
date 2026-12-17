@@ -251,3 +251,63 @@ describe('envelopes', () => {
     expect(isOk(decodeManager({ _tag: 'ack', v: 2, id: 1, code: 0 }))).toBe(false)
   })
 })
+
+describe('frame constructors and parsers', () => {
+  it('builds and round-trips each frame kind through the wire', async () => {
+    const frames = await import('../src/frames.js')
+    const { PROTOCOL_VERSION } = await import('../src/constants.js')
+    const { ResultCode } = await import('../src/result-code.js')
+
+    const hello = frames.helloFrame({ roomId: 'r1', udpHost: '1.2.3.4', udpPort: 7777 })
+    expect(hello).toMatchObject({ _tag: 'hello', v: PROTOCOL_VERSION, roomId: 'r1' })
+    expect(frames.parseNodeFrame(frames.encodeFrame(hello))).toMatchObject({ ok: true })
+
+    const snapshot = frames.snapshotFrame(1, {
+      roomId: 'r1' as never,
+      udpHost: '1.2.3.4' as never,
+      udpPort: 7777,
+      occupancy: { capacity: 8, physicalPlayers: 0, activePlayers: 0, reservedSlots: 0, version: 1 },
+      players: [],
+      timestamp: 1,
+    })
+    expect(frames.parseNodeFrame(frames.encodeFrame(snapshot))).toMatchObject({ ok: true })
+
+    const delta = frames.deltaFrame({
+      roomId: 'r1',
+      baseSeq: 1,
+      seq: 2,
+      upsert: [],
+      remove: ['p1'],
+      occupancy: { capacity: 8, physicalPlayers: 0, activePlayers: 0, reservedSlots: 0, version: 2 },
+      timestamp: 2,
+    })
+    expect(frames.parseNodeFrame(frames.encodeFrame(delta))).toMatchObject({ ok: true })
+
+    const notify = frames.notifyFrame({ _tag: 'room.destroyed', roomId: 'r1' as never })
+    expect(frames.parseNodeFrame(frames.encodeFrame(notify))).toMatchObject({ ok: true })
+
+    const ack = frames.ackFrame({ id: 7, code: ResultCode.OK })
+    expect(frames.parseNodeFrame(frames.encodeFrame(ack))).toMatchObject({ ok: true, frame: ack })
+
+    const pong = frames.pongFrame({ id: 3, echo: 100, nodeNow: 101 })
+    expect(frames.parseNodeFrame(frames.encodeFrame(pong))).toMatchObject({ ok: true, frame: pong })
+
+    const command = frames.commandFrame(9, {
+      _tag: 'room.resync',
+      roomId: 'r1' as never,
+      reason: 'sequence_gap',
+    })
+    expect(command).toMatchObject({ _tag: 'command', v: PROTOCOL_VERSION, id: 9 })
+    expect(frames.parseManagerFrame(frames.encodeFrame(command))).toMatchObject({ ok: true })
+
+    const ping = frames.pingFrame({ id: 4, at: 500 })
+    expect(frames.parseManagerFrame(frames.encodeFrame(ping))).toMatchObject({ ok: true })
+  })
+
+  it('reports a concrete reason for malformed input', async () => {
+    const frames = await import('../src/frames.js')
+    expect(frames.parseNodeFrame('not json')).toMatchObject({ ok: false, message: 'not JSON' })
+    expect(frames.parseNodeFrame('{}')).toMatchObject({ ok: false })
+    expect(frames.parseManagerFrame('{"_tag":"ack","v":2,"id":1,"code":0}')).toMatchObject({ ok: false })
+  })
+})
