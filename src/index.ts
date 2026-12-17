@@ -59,6 +59,7 @@ export {
   ProtocolVersion,
   CommandId,
   SequenceNumber,
+  PlayerStatus,
   PlayerObservation,
   OccupancyFacts,
   RoomState,

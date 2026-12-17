@@ -60,12 +60,15 @@ export const SequenceNumber = Schema.Number.check(
 )
 
 /** Player observation as reported by a node in its room mirror. */
+export const PlayerStatus = Schema.Literals(['ACTIVE', 'MOVING'])
+export type PlayerStatus = typeof PlayerStatus.Type
+
 export const PlayerObservation = Schema.Struct({
   playerId: wirePlayerId,
   /** Connection identity; a reconnect produces a new value. */
   sessionId: Schema.optional(SessionId),
   lvSeq: Schema.optional(LevelSequence),
-  status: Schema.Literals(['ACTIVE', 'MOVING']),
+  status: PlayerStatus,
   /**
    * Zero means "the player is between levels". Positive values are real level
    * ids. The manager treats zero as unknown rather than as a level.
