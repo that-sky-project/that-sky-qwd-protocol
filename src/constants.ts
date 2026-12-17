@@ -19,5 +19,15 @@ export const MAX_MOVE_GROUP = 7
  */
 export const MIN_COMMAND_ID = 1
 
-/** Control-plane version advertised on upgrade and in every envelope. */
-export const PROTOCOL_VERSION = 1
+/**
+ * Control-plane version advertised on upgrade and in every frame.
+ *
+ * Version 2 is a clean break from the event/telemetry protocol:
+ *
+ *   - the node replicates one authoritative room mirror through sequenced
+ *     `snapshot` / `delta` frames, and the manager resynchronises on any gap;
+ *   - notifications that are hints rather than state (`move.result`, ...) are
+ *     unsequenced and never block the mirror;
+ *   - `ping` / `pong` are first-class frames in both directions.
+ */
+export const PROTOCOL_VERSION = 2

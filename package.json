@@ -1,7 +1,7 @@
 {
   "name": "@that-sky/qwd-protocol",
-  "version": "1.0.0",
-  "description": "QWD ↔ room-node control-plane protocol: schemas, error codes, commands and events.",
+  "version": "2.0.0",
+  "description": "QWD ↔ room-node control-plane protocol (v2): node-pushed room mirror, resync, ping/pong and command/ack.",
   "license": "GPL-3.0-only",
   "type": "module",
   "engines": {

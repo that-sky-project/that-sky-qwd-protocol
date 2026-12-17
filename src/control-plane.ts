@@ -5,13 +5,9 @@ import {
   Capacities,
   LevelId,
   LevelSequence,
-  PlayerId,
   ReservationToken,
-  RoomId,
   SessionId,
   UnixMs,
-  LevelSequence as LevelSequenceSchema,
-  wireNodeId,
   wirePlayerId,
   wireReservationToken,
   wireRoomId,
@@ -19,20 +15,51 @@ import {
 import { UdpEndpoint, UdpPort, wireUdpHost } from './udp-endpoint.js'
 
 /**
- * Every control-plane message is JSON text with a `v` version field and one
- * discriminator. Three shapes share that envelope:
+ * Control plane v2 — node-pushed room mirror.
  *
- *   event    node → manager, unsolicited state
- *   command  manager → node, carries an `id` that the node must echo in an ack
- *   ack      node → manager, answers exactly one command id
+ * The room node owns the truth about itself; the manager is a replica. Instead
+ * of a stream of overlapping events that the manager has to reconcile, a node
+ * publishes one ordered mirror stream per connection:
  *
- * They are distinguished by which fields are present, never by a wrapper
- * object, so a message can be routed with a single discriminator check.
+ *   hello     node → manager   who the room is and where clients reach it
+ *   snapshot  node → manager   a complete, self-contained room state (resets)
+ *   delta     node → manager   the change since `baseSeq` (contiguous)
+ *   notify    node → manager   unsequenced hints (move results, draining, ...)
+ *   ack       node → manager   exactly one manager command id
+ *   pong      node → manager   answer to the manager's `ping`
+ *
+ * and the manager talks back with two frame kinds:
+ *
+ *   command   manager → node  carries a positive `id` the node echoes in an ack
+ *   ping      manager → node  liveness + round-trip measurement
+ *
+ * Sequencing rules for the mirror stream (one sequence space per room per
+ * connection):
+ *
+ *   - a `snapshot` always wins: it replaces the roster and occupancy whole and
+ *     establishes a new baseline `seq`, whatever the old baseline was;
+ *   - a `delta` is accepted only when `baseSeq === lastSeq` and
+ *     `seq === baseSeq + 1`; anything else means frames were lost, so the
+ *     manager discards nothing silently — it demands a fresh `snapshot` through
+ *     a `room.resync` command and refuses to plan against the room until then.
  */
-
 export const ProtocolVersion = Schema.Literal(PROTOCOL_VERSION)
 
-/** Player observation as reported by a node in room telemetry. */
+/** Positive bounded command id; zero is reserved so it can never be an ACK. */
+export const CommandId = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(1),
+  Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+)
+
+/** Mirror stream sequence number. */
+export const SequenceNumber = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(0),
+  Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+)
+
+/** Player observation as reported by a node in its room mirror. */
 export const PlayerObservation = Schema.Struct({
   playerId: wirePlayerId,
   /** Connection identity; a reconnect produces a new value. */
@@ -66,98 +93,65 @@ export const PlayerObservation = Schema.Struct({
 })
 export type PlayerObservation = typeof PlayerObservation.Type
 
-/** Room occupancy facts. These are generated together and never partially trusted. */
+/** Room occupancy facts. Generated together and never partially trusted. */
 export const OccupancyFacts = Schema.Struct({
-  capacity: Schema.optional(Schema.Literal(ROOM_CAPACITY)),
-  physicalPlayers: Schema.optional(Capacities.physicalPlayers),
-  activePlayers: Schema.optional(Capacities.activePlayers),
-  reservedSlots: Schema.optional(Capacities.reservedSlots),
-  /** Telemetry revision this report belongs to. */
-  version: Schema.optional(Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
-  /** Share of capacity in use, used only for display and scoring hints. */
-  load: Schema.optional(Schema.Number.check(
-    Schema.isGreaterThanOrEqualTo(0),
-    Schema.isLessThanOrEqualTo(1),
-  )),
-})
-export type OccupancyFacts = typeof OccupancyFacts.Type
-
-/** Room as a node advertises it. */
-export const RoomAdvertisement = Schema.Struct({
-  roomId: wireRoomId,
-  nodeId: wireNodeId,
-  udpHost: wireUdpHost,
-  udpPort: UdpPort,
   capacity: Schema.Literal(ROOM_CAPACITY),
-  players: Schema.Number.check(
-    Schema.isInt(),
-    Schema.isGreaterThanOrEqualTo(0),
-    Schema.isLessThanOrEqualTo(ROOM_CAPACITY),
-  ),
-  version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
-  region: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(32))),
-})
-export type RoomAdvertisement = typeof RoomAdvertisement.Type
-
-/**
- * Telemetry frame.
- *
- * A full frame is authoritative for the whole roster. A delta frame carries only
- * changed players plus removals and is valid only when its `baseSeq` equals the
- * last accepted `seq`; a gap means the manager must request `room.sync` rather
- * than accumulate an approximation.
- */
-export const RoomTelemetry = Schema.Struct({
-  roomId: wireRoomId,
-  seq: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
-  kind: Schema.Literals(['full', 'delta']),
-  baseSeq: Schema.optional(Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
-  removedPlayers: Schema.optional(
-    Schema.Array(wirePlayerId).check(Schema.isMaxLength(ROOM_CAPACITY)),
-  ),
-  players: Schema.Array(PlayerObservation).check(Schema.isMaxLength(ROOM_CAPACITY)),
   physicalPlayers: Capacities.physicalPlayers,
   activePlayers: Capacities.activePlayers,
   reservedSlots: Capacities.reservedSlots,
-  capacity: Schema.Literal(ROOM_CAPACITY),
-  version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
-  /** Receipt time at the node, used to reject a frame that predates the room. */
+  /** Mirror revision this report belongs to. */
+  version: SequenceNumber,
+})
+export type OccupancyFacts = typeof OccupancyFacts.Type
+
+/** A complete room state. A snapshot always replaces the previous one whole. */
+export const RoomState = Schema.Struct({
+  roomId: wireRoomId,
+  udpHost: wireUdpHost,
+  udpPort: UdpPort,
+  region: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(32))),
+  occupancy: OccupancyFacts,
+  players: Schema.Array(PlayerObservation).check(Schema.isMaxLength(ROOM_CAPACITY)),
+  /** Receipt time at the node, used for freshness diagnostics. */
   timestamp: UnixMs,
 })
-export type RoomTelemetry = typeof RoomTelemetry.Type
+export type RoomState = typeof RoomState.Type
 
-/** Node → manager events. */
-export const NodeEvent = Schema.Union([
-  Schema.TaggedStruct('node.ready', {
-    roomId: wireRoomId,
-    ...OccupancyFacts.fields,
-    timestamp: UnixMs,
-  }),
-  Schema.TaggedStruct('room.created', {
-    roomId: wireRoomId,
-    udpHost: wireUdpHost,
-    udpPort: UdpPort,
-    capacity: Schema.Literal(ROOM_CAPACITY),
-    players: Schema.Number.check(
-      Schema.isInt(),
-      Schema.isGreaterThanOrEqualTo(0),
-      Schema.isLessThanOrEqualTo(ROOM_CAPACITY),
-    ),
-    version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
-  }),
-  Schema.TaggedStruct('room.telemetry', { telemetry: RoomTelemetry }),
-  Schema.TaggedStruct('player.join', {
-    roomId: wireRoomId,
-    player: wirePlayerId,
-    sessionId: SessionId,
-    lvSeq: LevelSequence,
-    levelId: Schema.optional(LevelId),
-  }),
-  Schema.TaggedStruct('player.leave', {
-    roomId: wireRoomId,
-    player: wirePlayerId,
-    sessionId: Schema.optional(SessionId),
-  }),
+/** Room identity frame, sent first on every connection and after a conflict. */
+export const HelloFrame = Schema.TaggedStruct('hello', {
+  v: ProtocolVersion,
+  roomId: wireRoomId,
+  udpHost: wireUdpHost,
+  udpPort: UdpPort,
+  region: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(32))),
+})
+export type HelloFrame = typeof HelloFrame.Type
+
+/** Full mirror: authoritative replacement regardless of the previous baseline. */
+export const SnapshotFrame = Schema.TaggedStruct('snapshot', {
+  v: ProtocolVersion,
+  seq: SequenceNumber,
+  state: RoomState,
+})
+export type SnapshotFrame = typeof SnapshotFrame.Type
+
+/** Incremental mirror: valid only on top of `baseSeq`, advancing exactly one. */
+export const DeltaFrame = Schema.TaggedStruct('delta', {
+  v: ProtocolVersion,
+  roomId: wireRoomId,
+  baseSeq: SequenceNumber,
+  seq: SequenceNumber,
+  /** Players added or changed in this revision. */
+  upsert: Schema.Array(PlayerObservation).check(Schema.isMaxLength(ROOM_CAPACITY)),
+  /** Players that left the room in this revision. */
+  remove: Schema.Array(wirePlayerId).check(Schema.isMaxLength(ROOM_CAPACITY)),
+  occupancy: OccupancyFacts,
+  timestamp: UnixMs,
+})
+export type DeltaFrame = typeof DeltaFrame.Type
+
+/** Unsequenced hints that never affect the mirror baseline. */
+export const RoomNotice = Schema.Union([
   Schema.TaggedStruct('room.destroyed', { roomId: wireRoomId }),
   Schema.TaggedStruct('node.draining', { roomId: wireRoomId }),
   /** Source accepted or rejected the client-side move. */
@@ -187,8 +181,46 @@ export const NodeEvent = Schema.Union([
     expiresAt: UnixMs,
   }),
 ])
-export type NodeEvent = typeof NodeEvent.Type
-export type NodeEventTag = NodeEvent['_tag']
+export type RoomNotice = typeof RoomNotice.Type
+export type RoomNoticeTag = RoomNotice['_tag']
+
+export const NotifyFrame = Schema.TaggedStruct('notify', {
+  v: ProtocolVersion,
+  event: RoomNotice,
+})
+export type NotifyFrame = typeof NotifyFrame.Type
+
+/** Node acknowledgement of exactly one command id. */
+export const AckFrame = Schema.TaggedStruct('ack', {
+  v: ProtocolVersion,
+  id: CommandId,
+  code: Schema.Number.check(Schema.isInt()),
+  message: Schema.optional(Schema.String.check(Schema.isMaxLength(512))),
+  /** Command-specific success payload; validated by the command's own schema. */
+  data: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+})
+export type AckFrame = typeof AckFrame.Type
+
+/** Answer to a manager `ping`; echoes the ping id and send time. */
+export const PongFrame = Schema.TaggedStruct('pong', {
+  v: ProtocolVersion,
+  id: CommandId,
+  echo: UnixMs,
+  nodeNow: UnixMs,
+})
+export type PongFrame = typeof PongFrame.Type
+
+/** Every frame a node may send. */
+export const NodeFrame = Schema.Union([
+  HelloFrame,
+  SnapshotFrame,
+  DeltaFrame,
+  NotifyFrame,
+  AckFrame,
+  PongFrame,
+])
+export type NodeFrame = typeof NodeFrame.Type
+export type NodeFrameTag = NodeFrame['_tag']
 
 /** Manager → node commands. Each carries the id its ack must echo. */
 export const ManagerCommand = Schema.Union([
@@ -259,71 +291,49 @@ export const ManagerCommand = Schema.Union([
         playerId: wirePlayerId,
         sessionId: SessionId,
         levelId: LevelId,
-        lvSeq: LevelSequenceSchema,
+        lvSeq: LevelSequence,
       }),
     ).check(Schema.isMaxLength(MAX_MOVE_GROUP))),
   }),
-  /** Ask the node to send a full telemetry frame. */
-  Schema.TaggedStruct('room.sync', {
+  /**
+   * Forced resynchronisation. The node answers by emitting a fresh `snapshot`
+   * at the next sequence number; the manager never patches a broken chain.
+   */
+  Schema.TaggedStruct('room.resync', {
+    roomId: wireRoomId,
+    reason: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+  }),
+  /**
+   * Manager-issued notice that a room id was claimed by two different
+   * endpoints. The node must regenerate its room id and announce again.
+   */
+  Schema.TaggedStruct('room.id_conflict', {
     roomId: wireRoomId,
   }),
 ])
 export type ManagerCommand = typeof ManagerCommand.Type
 export type ManagerCommandTag = ManagerCommand['_tag']
 
-/**
- * Manager-issued notice that a room id was claimed by two different endpoints.
- * Carried in the command envelope with an implementation-reserved id; the node
- * must never echo it as an ack.
- */
-export const RoomIdConflict = Schema.TaggedStruct('room.id_conflict', {
-  roomId: wireRoomId,
-})
-
-/** Full outbound envelope. */
-export const CommandEnvelope = Schema.Struct({
+/** A correlated command. `id` is allocated by the manager, never reused live. */
+export const CommandFrame = Schema.TaggedStruct('command', {
   v: ProtocolVersion,
-  id: Schema.Number.check(
-    Schema.isInt(),
-    Schema.isGreaterThanOrEqualTo(1),
-    Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
-  ),
-  cmd: ManagerCommand,
+  id: CommandId,
+  op: ManagerCommand,
 })
+export type CommandFrame = typeof CommandFrame.Type
 
-/** Full inbound envelope: what a manager sends to a node. */
-export interface CommandEnvelope {
-  readonly v: typeof PROTOCOL_VERSION
-  readonly id: number
-  readonly cmd: ManagerCommand
-}
-
-/** Full outbound event envelope. */
-export const EventEnvelope = Schema.Struct({
+/** Manager liveness probe. The node answers with `pong`. */
+export const PingFrame = Schema.TaggedStruct('ping', {
   v: ProtocolVersion,
-  event: NodeEvent,
+  id: CommandId,
+  at: UnixMs,
 })
+export type PingFrame = typeof PingFrame.Type
 
-/** Node acknowledgement of exactly one command id. */
-export const AckEnvelope = Schema.Struct({
-  v: ProtocolVersion,
-  id: Schema.Number.check(
-    Schema.isInt(),
-    Schema.isGreaterThanOrEqualTo(1),
-    Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
-  ),
-  code: Schema.Number.check(Schema.isInt()),
-  message: Schema.optional(Schema.String.check(Schema.isMaxLength(512))),
-  /** Command-specific success payload; validated by the command's own schema. */
-  data: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-})
-export interface AckEnvelope {
-  readonly v: typeof PROTOCOL_VERSION
-  readonly id: number
-  readonly code: number
-  readonly message?: string
-  readonly data?: Readonly<Record<string, unknown>>
-}
+/** Every frame the manager may send. */
+export const ManagerFrame = Schema.Union([CommandFrame, PingFrame])
+export type ManagerFrame = typeof ManagerFrame.Type
+export type ManagerFrameTag = ManagerFrame['_tag']
 
 /**
  * What a node returns per command. `expiresAt` is mandatory for the two
@@ -339,7 +349,7 @@ export const ReserveAckData = Schema.Struct({
   physicalPlayers: Capacities.physicalPlayers,
   activePlayers: Capacities.activePlayers,
   reservedSlots: Capacities.reservedSlots,
-  version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  version: SequenceNumber,
   slots: Schema.optional(Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1))),
   idempotent: Schema.optional(Schema.Boolean),
 })
@@ -359,26 +369,20 @@ export const COMMAND_TAGS = [
   'move.prepare',
   'move.cancel',
   'move.commit',
-  'room.sync',
+  'room.resync',
+  'room.id_conflict',
 ] as const satisfies readonly ManagerCommandTag[]
 
-export const EVENT_TAGS = [
-  'node.ready',
-  'room.created',
-  'room.telemetry',
-  'player.join',
-  'player.leave',
+export const NOTICE_TAGS = [
   'room.destroyed',
   'node.draining',
   'move.result',
   'move.completed',
   'reservation.expired',
-] as const satisfies readonly NodeEventTag[]
+] as const satisfies readonly RoomNoticeTag[]
 
 export {
-  PlayerId,
-  RoomId,
-  ReservationToken,
   ResultCode,
   UdpEndpoint,
+  ReservationToken,
 }

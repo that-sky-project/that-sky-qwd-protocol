@@ -3,8 +3,8 @@
  * between the QWD room manager and XYSky room nodes.
  *
  * Both processes import these schemas, so they cannot disagree about wire
- * shapes, capacity, or result codes. Anything that both sides must agree on
- * belongs here; anything only one side cares about does not.
+ * shapes, capacity, sequence rules, or result codes. Anything that both sides
+ * must agree on belongs here; anything only one side cares about does not.
  */
 
 export {
@@ -57,20 +57,29 @@ export {
 
 export {
   ProtocolVersion,
+  CommandId,
+  SequenceNumber,
   PlayerObservation,
   OccupancyFacts,
-  RoomAdvertisement,
-  RoomTelemetry,
-  NodeEvent,
-  type NodeEventTag,
+  RoomState,
+  HelloFrame,
+  SnapshotFrame,
+  DeltaFrame,
+  RoomNotice,
+  type RoomNoticeTag,
+  NotifyFrame,
+  AckFrame,
+  PongFrame,
+  NodeFrame,
+  type NodeFrameTag,
   ManagerCommand,
   type ManagerCommandTag,
-  RoomIdConflict,
-  CommandEnvelope,
-  EventEnvelope,
-  AckEnvelope,
+  CommandFrame,
+  PingFrame,
+  ManagerFrame,
+  type ManagerFrameTag,
   ReserveAckData,
   MoveCommitAckData,
   COMMAND_TAGS,
-  EVENT_TAGS,
+  NOTICE_TAGS,
 } from './control-plane.js'
